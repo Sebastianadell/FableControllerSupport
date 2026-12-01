@@ -198,11 +198,15 @@ static bool g_HotbarLTBeforeRT = false;
 static bool g_HotbarPage2 = false;
 static bool g_InProcessQAInput = false;
 static bool g_InDrawQA = false;
-static bool  g_RightStickButtonHeld = false;
-static float g_LookStickX = 0.0f;
-static float g_LookStickY = 0.0f;
 
 DWORD g_ActiveXInputSlot = (DWORD)-1;
+XINPUT_STATE g_CachedXInputState = {};
+bool g_CachedXInputConnected = false;
+DWORD g_LastXInputScanTick = 0;
+
+static float g_FrameRightStickX = 0.0f;
+static float g_FrameRightStickY = 0.0f;
+static bool g_RightStickScrolledThisFrame = false;
 
 #pragma pack(push, 1)
 struct EngineInputEvent {
@@ -350,12 +354,9 @@ static bool PollXInputActivity(XINPUT_STATE* outState = nullptr) {
             if (IsXInputActive(xState)) {
                 g_IsControllerActive = true;
                 SetCursorHidden(true, "XInput");
-                g_CurrentDPadMask = ExtractXInputDPadMask(xState.Gamepad.wButtons);
-                g_DPadFromXInput = (g_CurrentDPadMask != 0);
-            } else if (g_DPadFromXInput) {
-                g_CurrentDPadMask = 0;
-                g_DPadFromXInput = false;
             }
+            g_CurrentDPadMask = ExtractXInputDPadMask(xState.Gamepad.wButtons);
+            g_DPadFromXInput = true;
             if (outState) *outState = xState;
             return true;
         }
@@ -366,6 +367,12 @@ static bool PollXInputActivity(XINPUT_STATE* outState = nullptr) {
         }
     }
 
+    DWORD now = GetTickCount();
+    if ((now - g_LastXInputScanTick) < 500) {
+        return false;
+    }
+    g_LastXInputScanTick = now;
+
     XINPUT_STATE xState;
     for (DWORD i = 0; i < 4; i++) {
         if (DynXInputGetState(i, &xState) == ERROR_SUCCESS && IsXInputActive(xState)) {
@@ -373,7 +380,7 @@ static bool PollXInputActivity(XINPUT_STATE* outState = nullptr) {
             g_IsControllerActive = true;
             SetCursorHidden(true, "XInput");
             g_CurrentDPadMask = ExtractXInputDPadMask(xState.Gamepad.wButtons);
-            g_DPadFromXInput = (g_CurrentDPadMask != 0);
+            g_DPadFromXInput = true;
             if (outState) *outState = xState;
             return true;
         }
@@ -1134,34 +1141,44 @@ void __fastcall Hooked_CFrontEndScreen_ProcessEvent(void* pObserver, void* edx, 
     o_CFrontEndScreen_ProcessEvent(pObserver, eventId);
 }
 
+static void IG_ProcessActiveModalFromInputManager(void* pInputManager);
+
 void PushEventToVector(void* pInputManager, uint8_t buttonId, uint32_t eventType, uint32_t deviceNum) {
-    EngineInputEvent** _Myfirst = (EngineInputEvent**)((uintptr_t)pInputManager + 0x10);
-    EngineInputEvent** _Mylast = (EngineInputEvent**)((uintptr_t)pInputManager + 0x14);
-    EngineInputEvent** _Myend = (EngineInputEvent**)((uintptr_t)pInputManager + 0x18);
-    int* NoStoredEvents = (int*)((uintptr_t)pInputManager + 0x1C);
+    if (!pInputManager) return;
 
-    if (!_Mylast || !_Myend || *_Mylast == nullptr || *_Mylast >= *_Myend) return;
-
-    EngineInputEvent* newEvent = *_Mylast;
-    memset(newEvent, 0, sizeof(EngineInputEvent));
+    EngineInputEvent ev;
+    memset(&ev, 0, sizeof(EngineInputEvent));
 
     float engineTime = (float)GFGetTime();
     float pressure = (eventType == 21) ? 0.0f : 1.0f;
 
-    newEvent->JoystickButton = buttonId;
-    newEvent->JoystickPressure = pressure;
-    newEvent->DeviceType = 1;
-    newEvent->DeviceNumber = deviceNum;
-    newEvent->EventType = eventType;
-    newEvent->CurrentTime = engineTime;
-    newEvent->StartTime = engineTime;
+    ev.JoystickButton = buttonId;
+    ev.JoystickPressure = pressure;
+    ev.DeviceType = 1;
+    ev.DeviceNumber = deviceNum;
+    ev.EventType = eventType;
+    ev.CurrentTime = engineTime;
+    ev.StartTime = engineTime;
 
-    *_Mylast = (EngineInputEvent*)((uintptr_t)(*_Mylast) + sizeof(EngineInputEvent));
+    EngineInputEvent** _Mylast = (EngineInputEvent**)((uintptr_t)pInputManager + 0x14);
+    EngineInputEvent** _Myend = (EngineInputEvent**)((uintptr_t)pInputManager + 0x18);
+    int* NoStoredEvents = (int*)((uintptr_t)pInputManager + 0x1C);
+
+    if (*_Mylast < *_Myend && *_Mylast != nullptr) {
+        memcpy(*_Mylast, &ev, sizeof(EngineInputEvent));
+        *_Mylast = (EngineInputEvent*)((uintptr_t)(*_Mylast) + sizeof(EngineInputEvent));
+    }
+    else {
+        uint8_t dummyIter = 0;
+        void* pVec = (void*)((uintptr_t)pInputManager + 0x10);
+        EngineVecInsertOne(pVec, *_Mylast, &ev, &dummyIter, (void*)1, 1);
+    }
     (*NoStoredEvents)++;
 }
 
 void ProcessDPadInjection() {
-    if (!g_pInputManager || !g_IsControllerActive) return;
+    if (!g_pInputManager) return;
+    if (!g_IsControllerActive) g_CurrentDPadMask = 0;
 
     auto EvaluateAndInject = [&](WORD mask, uint8_t btnId) {
         bool isHeld = (g_CurrentDPadMask & mask) != 0;
@@ -1173,7 +1190,7 @@ void ProcessDPadInjection() {
         else if (!isHeld && wasHeld) eventType = 21;
 
         if (eventType != 0) {
-            SetCursorHidden(true, "DPad");
+            if (eventType != 21) SetCursorHidden(true, "DPad");
             PushEventToVector(g_pInputManager, btnId, eventType, 0);
             PushEventToVector(g_pInputManager, btnId, eventType, 1);
             PushEventToVector(g_pInputManager, btnId, eventType, 2);
@@ -1184,6 +1201,30 @@ void ProcessDPadInjection() {
     EvaluateAndInject(DPAD_MASK_DOWN, 14);
     EvaluateAndInject(DPAD_MASK_LEFT, 15);
     EvaluateAndInject(DPAD_MASK_RIGHT, 16);
+}
+
+void ProcessXInputTriggerInjection() {
+    if (!g_pInputManager) return;
+
+    bool ltNow = (g_IsControllerActive && g_CachedXInputConnected && g_CachedXInputState.Gamepad.bLeftTrigger > 30);
+    bool rtNow = (g_IsControllerActive && g_CachedXInputConnected && g_CachedXInputState.Gamepad.bRightTrigger > 30);
+
+    auto EvalTrigger = [&](bool nowHeld, bool& prevHeld, uint8_t btnId) {
+        uint32_t eventType = 0;
+        if (nowHeld && !prevHeld) eventType = 19;
+        else if (nowHeld && prevHeld) eventType = 20;
+        else if (!nowHeld && prevHeld) eventType = 21;
+        prevHeld = nowHeld;
+
+        if (eventType != 0) {
+            PushEventToVector(g_pInputManager, btnId, eventType, 0);
+            PushEventToVector(g_pInputManager, btnId, eventType, 1);
+            PushEventToVector(g_pInputManager, btnId, eventType, 2);
+        }
+    };
+
+    EvalTrigger(ltNow, g_LT_State, 7);
+    EvalTrigger(rtNow, g_RT_State, 8);
 }
 
 void InjectKeyboardReturnToInputManager(void* pInputManager) {
@@ -1283,163 +1324,30 @@ bool __fastcall Hooked_GFPlayFullScreenXBoxMovie(
     return result;
 }
 
-static bool IsFirstPersonModConfigured() {
-    static bool s_Checked = false;
-    static bool s_Configured = false;
-    if (s_Checked) return s_Configured;
-    s_Checked = true;
-
-    char exePath[MAX_PATH] = {};
-    DWORD len = GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
-        Log("FirstPersonView check: failed to resolve Fable executable path.");
-        return false;
-    }
-
-    std::string exeStr(exePath, len);
-    size_t lastSlash = exeStr.find_last_of("\\/");
-    if (lastSlash == std::string::npos) {
-        Log("FirstPersonView check: failed to determine Fable root directory.");
-        return false;
-    }
-
-    std::string rootDir = exeStr.substr(0, lastSlash);
-    std::string iniPath = rootDir + "\\mods.ini";
-    DWORD iniAttrs = GetFileAttributesA(iniPath.c_str());
-    if (iniAttrs == INVALID_FILE_ATTRIBUTES || (iniAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        LogFmt("FirstPersonView check: mods.ini not found at %s", iniPath.c_str());
-        return false;
-    }
-
-    bool iniEnabled =
-        (GetPrivateProfileIntA("Mods", "FirstPersonView\\FirstPersonView.dll", 0, iniPath.c_str()) != 0) ||
-        (GetPrivateProfileIntA("Mods", "FirstPersonView/FirstPersonView.dll", 0, iniPath.c_str()) != 0);
-    if (!iniEnabled) {
-        LogFmt("FirstPersonView check: disabled or missing in %s", iniPath.c_str());
-        return false;
-    }
-
-    char modsDirBuf[MAX_PATH] = {};
-    GetPrivateProfileStringA("Settings", "ModsDirectory", "Mods", modsDirBuf, MAX_PATH, iniPath.c_str());
-    std::string rawModsDir(modsDirBuf);
-
-    size_t firstNonSpace = rawModsDir.find_first_not_of(" \t");
-    if (firstNonSpace == std::string::npos) {
-        rawModsDir = "Mods";
-    }
-    else {
-        size_t lastNonSpace = rawModsDir.find_last_not_of(" \t");
-        rawModsDir = rawModsDir.substr(firstNonSpace, lastNonSpace - firstNonSpace + 1);
-    }
-
-    while (rawModsDir.size() >= 2 && rawModsDir[0] == '.' && (rawModsDir[1] == '\\' || rawModsDir[1] == '/')) {
-        rawModsDir.erase(0, 2);
-    }
-    while (!rawModsDir.empty() && (rawModsDir.back() == '\\' || rawModsDir.back() == '/')) {
-        if (rawModsDir.size() == 3 && rawModsDir[1] == ':') break;
-        rawModsDir.pop_back();
-    }
-
-    bool isAbsolute =
-        (rawModsDir.size() >= 2 && rawModsDir[1] == ':') ||
-        (rawModsDir.size() >= 2 && rawModsDir[0] == '\\' && rawModsDir[1] == '\\');
-
-    std::string modsDir;
-    if (isAbsolute) {
-        modsDir = rawModsDir;
-    }
-    else if (rawModsDir.empty() || rawModsDir == ".") {
-        modsDir = rootDir;
-    }
-    else {
-        modsDir = rootDir + "\\" + rawModsDir;
-    }
-
-    while (!modsDir.empty() && (modsDir.back() == '\\' || modsDir.back() == '/')) {
-        if (modsDir.size() == 3 && modsDir[1] == ':') break;
-        modsDir.pop_back();
-    }
-
-    std::string fpModDir = modsDir + "\\FirstPersonView";
-    DWORD dirAttrs = GetFileAttributesA(fpModDir.c_str());
-    bool folderExists = (dirAttrs != INVALID_FILE_ATTRIBUTES && (dirAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-
-    s_Configured = folderExists;
-    LogFmt("FirstPersonView check: mods.ini enabled=1, folder (%s) %s",
-        fpModDir.c_str(), folderExists ? "FOUND" : "NOT FOUND");
-    return s_Configured;
-}
-
-static bool IsFirstPersonModLoaded() {
-    if (!IsFirstPersonModConfigured()) return false;
-    static bool s_Detected = false;
-    if (s_Detected) return true;
-    if (GetModuleHandleA("FirstPersonView.dll") != nullptr) {
-        s_Detected = true;
-        return true;
-    }
-    return false;
-}
-
-static void ApplyRadialDeadzone(float rawX, float rawY, float deadzone, float& outX, float& outY) {
-    if (rawX < -1.0f) rawX = -1.0f;
-    else if (rawX > 1.0f) rawX = 1.0f;
-    if (rawY < -1.0f) rawY = -1.0f;
-    else if (rawY > 1.0f) rawY = 1.0f;
-
-    float mag = sqrtf(rawX * rawX + rawY * rawY);
-    if (mag <= deadzone) {
-        outX = 0.0f;
-        outY = 0.0f;
-        return;
-    }
-
-    float scaled = (mag - deadzone) / (1.0f - deadzone);
-    if (scaled > 1.0f) scaled = 1.0f;
-    float curved = scaled * (0.4f + 0.6f * scaled);
-    outX = (rawX / mag) * curved;
-    outY = (rawY / mag) * curved;
-}
-
-extern "C" {
-    __declspec(dllexport) bool __cdecl FCS_IsControllerActive() {
-        return g_IsControllerActive;
-    }
-
-    __declspec(dllexport) bool __cdecl FCS_IsRightStickButtonHeld() {
-        return g_RightStickButtonHeld;
-    }
-
-    __declspec(dllexport) void __cdecl FCS_GetLookStickAxes(float* outX, float* outY) {
-        if (outX) *outX = g_LookStickX;
-        if (outY) *outY = g_LookStickY;
-    }
-}
-
 void __fastcall Hooked_CInputManager_Update(void* _this, void* edx) {
     g_pInputManager = _this;
     g_LastDPadMask = g_CurrentDPadMask;
     g_InjectedThisFrame = false;
+    g_FrameRightStickX = 0.0f;
+    g_FrameRightStickY = 0.0f;
+    g_RightStickScrolledThisFrame = false;
+    g_CachedXInputConnected = PollXInputActivity(&g_CachedXInputState);
 
     o_CInputManager_Update(_this);
 
     // Recover controller focus/cursor state even if mouse/keyboard cleared g_IsControllerActive
     // or if DirectInput GetDeviceData returned 0 buffered items for an XInput controller.
-    XINPUT_STATE xState = {};
-    bool hasXInput = PollXInputActivity(&xState);
+    if (g_ActiveXInputSlot != (DWORD)-1) {
+        g_CachedXInputConnected = PollXInputActivity(&g_CachedXInputState);
+    }
+    XINPUT_STATE& xState = g_CachedXInputState;
+    bool hasXInput = g_CachedXInputConnected;
     if (g_CurrentDPadMask != 0) {
         g_IsControllerActive = true;
         SetCursorHidden(true, "DPad");
     }
     bool rtNow = (hasXInput && xState.Gamepad.bRightTrigger > 30);
     bool ltNow = (hasXInput && xState.Gamepad.bLeftTrigger > 30);
-    bool xinputHasActivity = hasXInput && IsXInputActive(xState);
-    bool xinputR3 = (hasXInput && (xState.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0);
-    bool dinputR3 = false;
-    float dinputLX = 0.0f, dinputLY = 0.0f;
-    float dinputRX = 0.0f, dinputRY = 0.0f;
-    bool hasDInputL = false, hasDInputR = false;
-
     if (_this) {
         EngineInputEvent* first = *(EngineInputEvent**)((uintptr_t)_this + 0x10);
         EngineInputEvent* last  = *(EngineInputEvent**)((uintptr_t)_this + 0x14);
@@ -1451,76 +1359,20 @@ void __fastcall Hooked_CInputManager_Update(void* _this, void* edx) {
                         SetCursorHidden(true, "InputMgr_JoyBtn");
                         if (cur->JoystickButton == 8) rtNow = true;
                         if (cur->JoystickButton == 7) ltNow = true;
-                        if (cur->JoystickButton == 10) dinputR3 = true;
                     }
                     else if (cur->EventType == 17 || cur->EventType == 18) {
                         float x = *(float*)((uintptr_t)cur + 0);
                         float y = *(float*)((uintptr_t)cur + 4);
+                        if (cur->EventType == 18) {
+                            g_FrameRightStickX = x;
+                            g_FrameRightStickY = y;
+                        }
                         if (fabsf(x) > 0.25f || fabsf(y) > 0.25f) {
                             g_IsControllerActive = true;
                             SetCursorHidden(true, "InputMgr_JoyAxis");
                         }
-                        if (cur->EventType == 17) {
-                            dinputLX = x;
-                            dinputLY = -y;
-                            hasDInputL = true;
-                        }
-                        else {
-                            dinputRX = x;
-                            dinputRY = -y;
-                            hasDInputR = true;
-                        }
                     }
                 }
-            }
-        }
-    }
-
-    bool r3Now = xinputR3 || (!xinputHasActivity && dinputR3);
-    float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
-    if (hasXInput) {
-        ApplyRadialDeadzone(xState.Gamepad.sThumbLX / 32767.0f, xState.Gamepad.sThumbLY / 32767.0f, 0.20f, lx, ly);
-        ApplyRadialDeadzone(xState.Gamepad.sThumbRX / 32767.0f, xState.Gamepad.sThumbRY / 32767.0f, 0.20f, rx, ry);
-    }
-    if (!hasXInput || (!xinputHasActivity && lx == 0.0f && ly == 0.0f && rx == 0.0f && ry == 0.0f)) {
-        if (hasDInputL) ApplyRadialDeadzone(dinputLX, dinputLY, 0.20f, lx, ly);
-        if (hasDInputR) ApplyRadialDeadzone(dinputRX, dinputRY, 0.20f, rx, ry);
-    }
-    float combX = lx + rx;
-    float combY = ly + ry;
-    float combMag = sqrtf(combX * combX + combY * combY);
-    if (combMag > 1.0f) {
-        combX /= combMag;
-        combY /= combMag;
-    }
-    g_RightStickButtonHeld = g_IsControllerActive && r3Now;
-    g_LookStickX = g_IsControllerActive ? combX : 0.0f;
-    g_LookStickY = g_IsControllerActive ? combY : 0.0f;
-
-    if (_this && *(void**)Retail::ADDR_PMAINGAMECOMPONENT != nullptr && IsFirstPersonModLoaded()) {
-        EngineInputEvent** pFirst = (EngineInputEvent**)((uintptr_t)_this + 0x10);
-        EngineInputEvent** pLast  = (EngineInputEvent**)((uintptr_t)_this + 0x14);
-        int* pNoStoredEvents      = (int*)((uintptr_t)_this + 0x1C);
-        if (*pFirst && *pLast && *pLast > *pFirst) {
-            EngineInputEvent* writePtr = *pFirst;
-            int removed = 0;
-            for (EngineInputEvent* readPtr = *pFirst; readPtr < *pLast; ++readPtr) {
-                bool isR3Event = (readPtr->DeviceType == 1 &&
-                    (readPtr->EventType == 19 || readPtr->EventType == 20 || readPtr->EventType == 21) &&
-                    readPtr->JoystickButton == 10);
-                if (isR3Event) {
-                    ++removed;
-                }
-                else {
-                    if (writePtr != readPtr) {
-                        *writePtr = *readPtr;
-                    }
-                    ++writePtr;
-                }
-            }
-            if (removed > 0) {
-                *pLast = writePtr;
-                *pNoStoredEvents = (int)(writePtr - *pFirst);
             }
         }
     }
@@ -1549,9 +1401,11 @@ void __fastcall Hooked_CInputManager_Update(void* _this, void* edx) {
     // including XInput, since we are wiping the raw hardware buffer.
     if (!g_InjectedThisFrame) {
         ProcessDPadInjection();
+        ProcessXInputTriggerInjection();
         g_InjectedThisFrame = true; // Mark as injected to be perfectly safe against double-fires
     }
 
+    IG_ProcessActiveModalFromInputManager(_this);
     ProcessMovieSkipInput(_this);
 }
 
@@ -1620,6 +1474,16 @@ static void IG_SendUIEvent(int eventId) {
     if (!uiMgr) return;
     void** vTable = *(void***)uiMgr;
     ((NUISystem_SendEvent_t)vTable[0])(uiMgr, eventId);
+}
+
+static void IG_SendRightStickScroll(float rx, float ry) {
+    void* uiMgr = NUISystem_GetInstance();
+    if (!IsSanePtr(uiMgr)) return;
+    float joy[2] = { rx, ry };
+    typedef void(__thiscall* SetJoyMove_t)(void*, const float*);
+    auto setJoy = *(SetJoyMove_t*)(*(uintptr_t*)uiMgr + 152);
+    setJoy(uiMgr, joy);
+    IG_SendUIEvent(ry > 0.0f ? 7 : 6);
 }
 
 static bool IG_IsExclusivelyObserved() {
@@ -1894,6 +1758,132 @@ static void IG_ResetPairVisuals(void* containerKey, void* btn0, void* btn1) {
     FE_ChangeState(btn0, 0u);
     if (btn1) FE_ChangeState(btn1, 0u);
     g_InGamePairSelection.erase((uintptr_t)containerKey);
+}
+
+static uint32_t g_ModalSwallowButtonsMask = 0;
+static DWORD g_ModalSwallowTick = 0;
+static bool g_ModalStickLeftHeld = false;
+static bool g_ModalStickRightHeld = false;
+
+static void IG_ProcessActiveModalFromInputManager(void* pInputManager) {
+    if (!pInputManager) return;
+    if (*(void**)Retail::ADDR_PMAINGAMECOMPONENT == nullptr || IG_IsWorldLoadingOrResetting()) {
+        g_ModalSwallowButtonsMask = 0;
+        g_ModalStickLeftHeld = false;
+        g_ModalStickRightHeld = false;
+        return;
+    }
+
+    EngineInputEvent** pFirst = (EngineInputEvent**)((uintptr_t)pInputManager + 0x10);
+    EngineInputEvent** pLast  = (EngineInputEvent**)((uintptr_t)pInputManager + 0x14);
+    int* pCount               = (int*)((uintptr_t)pInputManager + 0x1C);
+    if (!pFirst || !pLast || !*pFirst || !*pLast || *pLast < *pFirst) return;
+
+    void* dlg = nullptr;
+    void* btn0 = nullptr;
+    void* btn1 = nullptr;
+    bool isOkOnly = false;
+
+    if (g_IsControllerActive && IG_FindActiveModalButtons(dlg, btn0, btn1, isOkOnly)) {
+        int& sel = IG_EnsurePairHighlight(dlg, btn0, btn1);
+        if (btn1 && sel != 0 && sel != 1) sel = 0;
+
+        bool modalDismissed = false;
+        EngineInputEvent* writePtr = *pFirst;
+        for (EngineInputEvent* cur = *pFirst; cur < *pLast; ++cur) {
+            if (cur->DeviceType == 1) {
+                if (!modalDismissed) {
+                    if (cur->EventType == 17) {
+                        float lx = *(float*)((uintptr_t)cur + 0);
+                        if (fabsf(lx) < 0.35f) {
+                            g_ModalStickLeftHeld = false;
+                            g_ModalStickRightHeld = false;
+                        }
+                        else if (btn1 && lx < -0.6f) {
+                            if (!g_ModalStickLeftHeld) {
+                                g_ModalStickLeftHeld = true;
+                                g_ModalStickRightHeld = false;
+                                sel = 0;
+                                IG_ApplyPairVisuals(btn0, btn1, sel);
+                            }
+                        }
+                        else if (btn1 && lx > 0.6f) {
+                            if (!g_ModalStickRightHeld) {
+                                g_ModalStickRightHeld = true;
+                                g_ModalStickLeftHeld = false;
+                                sel = 1;
+                                IG_ApplyPairVisuals(btn0, btn1, sel);
+                            }
+                        }
+                    }
+                    else if (cur->EventType == 19) {
+                        uint8_t btn = cur->JoystickButton;
+                        if (btn1 && btn == 15) {
+                            sel = 0;
+                            IG_ApplyPairVisuals(btn0, btn1, sel);
+                        }
+                        else if (btn1 && btn == 16) {
+                            sel = 1;
+                            IG_ApplyPairVisuals(btn0, btn1, sel);
+                        }
+                        else if (btn == 4 || btn == 5) {
+                            const int selVal = sel;
+                            IG_ResetPairVisuals(dlg, btn0, btn1);
+                            int evId = isOkOnly ? 4 : ((btn == 5 || selVal == 1) ? 5 : 4);
+                            IG_SendUIEvent(evId);
+                            if (btn < 32) {
+                                g_ModalSwallowButtonsMask |= (1u << btn);
+                                g_ModalSwallowTick = GetTickCount();
+                            }
+                            modalDismissed = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (writePtr != cur) {
+                *writePtr = *cur;
+            }
+            ++writePtr;
+        }
+        *pLast = writePtr;
+        *pCount = (int)(writePtr - *pFirst);
+        return;
+    }
+
+    g_ModalStickLeftHeld = false;
+    g_ModalStickRightHeld = false;
+
+    if (g_ModalSwallowButtonsMask != 0) {
+        if ((GetTickCount() - g_ModalSwallowTick) > 500) {
+            g_ModalSwallowButtonsMask = 0;
+            return;
+        }
+        EngineInputEvent* writePtr = *pFirst;
+        for (EngineInputEvent* cur = *pFirst; cur < *pLast; ++cur) {
+            if (cur->DeviceType == 1 && cur->JoystickButton < 32) {
+                uint32_t bit = 1u << cur->JoystickButton;
+                if (g_ModalSwallowButtonsMask & bit) {
+                    if (cur->EventType == 20) {
+                        continue;
+                    }
+                    if (cur->EventType == 21) {
+                        g_ModalSwallowButtonsMask &= ~bit;
+                        continue;
+                    }
+                    if (cur->EventType == 19) {
+                        g_ModalSwallowButtonsMask &= ~bit;
+                    }
+                }
+            }
+            if (writePtr != cur) {
+                *writePtr = *cur;
+            }
+            ++writePtr;
+        }
+        *pLast = writePtr;
+        *pCount = (int)(writePtr - *pFirst);
+    }
 }
 
 enum IGPairMode {
@@ -3034,6 +3024,11 @@ static void IG_SyncControllerFocus() {
             IG_ValidateHotbarAssignState(tcInv);
         }
     }
+
+    if (!g_RightStickScrolledThisFrame && fabsf(g_FrameRightStickY) > 0.25f && !IG_IsExclusivelyObserved()) {
+        IG_SendRightStickScroll(g_FrameRightStickX, g_FrameRightStickY);
+        g_RightStickScrolledThisFrame = true;
+    }
 }
 
 char __fastcall Hooked_CTCInventory_IsSaveMenuReceivingInput(void* _this, void* edx) {
@@ -3070,6 +3065,10 @@ void __fastcall Hooked_CInputProcessInventory_ProcessInput(
     }
 
     if (g_IsControllerActive && ev && ev->DeviceType == 1) {
+        if (ev->EventType == 18) {
+            g_RightStickScrolledThisFrame = true;
+        }
+
         // Priority 1: Active OK / Yes-No popup modals in ConcurrentExclusiveObservers
         void* dlg = nullptr;
         void* btn0 = nullptr;
@@ -3135,6 +3134,18 @@ void __fastcall Hooked_CInputProcessQuestCompletionUI_ProcessInput(
     void* _this, void* edx, const EngineInputEvent* ev, void* processedInput)
 {
     if (g_IsControllerActive && ev && ev->DeviceType == 1) {
+        if (ev->EventType == 18) {
+            float xy[2] = { 0.0f, 0.0f };
+            typedef void(__thiscall* GetJoy_t)(const void*, float*);
+            ((GetJoy_t)Retail::ADDR_CINPUTEVENT_GET_JOYSTICK_POS)(ev, xy);
+            if (fabsf(xy[1]) > 0.2f) {
+                IG_SendRightStickScroll(xy[0], xy[1]);
+                g_RightStickScrolledThisFrame = true;
+                IG_MarkPerformed(processedInput);
+                return;
+            }
+        }
+
         void* cPlayer = *(void**)((uintptr_t)_this + 24);
         void* tcQC = IG_GetControlledThingComponent(cPlayer, 252);
         void* respawnBtn = nullptr;
@@ -3500,9 +3511,6 @@ static void ResetInGameSessionState(const char* reason, void* playerGui) {
     g_HotbarPage2 = false;
     g_InProcessQAInput = false;
     g_InDrawQA = false;
-    g_RightStickButtonHeld = false;
-    g_LookStickX = 0.0f;
-    g_LookStickY = 0.0f;
     memset(g_XboxAbilityBuffer, 0, sizeof(g_XboxAbilityBuffer));
     memset(g_XboxQuickAccessBuffer, 0, sizeof(g_XboxQuickAccessBuffer));
 }
@@ -3734,6 +3742,103 @@ tGetDeviceState oGetDeviceState = nullptr;
 typedef HRESULT(WINAPI* tSetCooperativeLevel)(IDirectInputDevice8W* _this, HWND hwnd, DWORD dwFlags);
 tSetCooperativeLevel oSetCooperativeLevel = nullptr;
 
+typedef HRESULT(WINAPI* tSetProperty)(IDirectInputDevice8W* _this, REFGUID rguidProp, LPCDIPROPHEADER pdiph);
+tSetProperty oSetProperty = nullptr;
+
+struct DInputDeviceCacheEntry {
+    IDirectInputDevice8W* dev;
+    DWORD devType;
+    WORD vid;
+    WORD pid;
+    bool isXInputDevice;
+    bool isPlayStation;
+    bool valid;
+};
+
+static constexpr size_t DINPUT_CACHE_SIZE = 16;
+static DInputDeviceCacheEntry g_DInputDeviceCache[DINPUT_CACHE_SIZE] = {};
+static std::mutex g_DInputCacheMutex;
+
+static void InvalidateDInputDeviceCache(IDirectInputDevice8W* dev) {
+    if (!dev) return;
+    std::lock_guard<std::mutex> lock(g_DInputCacheMutex);
+    for (size_t i = 0; i < DINPUT_CACHE_SIZE; ++i) {
+        if (g_DInputDeviceCache[i].valid && g_DInputDeviceCache[i].dev == dev) {
+            g_DInputDeviceCache[i].valid = false;
+            g_DInputDeviceCache[i].dev = nullptr;
+        }
+    }
+}
+
+static bool ContainsCaseInsensitiveW(const wchar_t* haystack, const wchar_t* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t needleLen = wcslen(needle);
+    for (const wchar_t* p = haystack; *p; ++p) {
+        if (_wcsnicmp(p, needle, needleLen) == 0) return true;
+    }
+    return false;
+}
+
+static DInputDeviceCacheEntry GetCachedDInputDeviceInfo(IDirectInputDevice8W* dev) {
+    {
+        std::lock_guard<std::mutex> lock(g_DInputCacheMutex);
+        for (size_t i = 0; i < DINPUT_CACHE_SIZE; ++i) {
+            if (g_DInputDeviceCache[i].valid && g_DInputDeviceCache[i].dev == dev) {
+                return g_DInputDeviceCache[i];
+            }
+        }
+    }
+
+    DInputDeviceCacheEntry entry = {};
+    entry.dev = dev;
+    entry.valid = true;
+
+    if (dev) {
+        DIDEVICEINSTANCEW diDevInfo;
+        ZeroMemory(&diDevInfo, sizeof(diDevInfo));
+        diDevInfo.dwSize = sizeof(DIDEVICEINSTANCEW);
+        if (SUCCEEDED(dev->GetDeviceInfo(&diDevInfo))) {
+            entry.devType = diDevInfo.dwDevType & 0xFF;
+            entry.vid = LOWORD(diDevInfo.guidProduct.Data1);
+            entry.pid = HIWORD(diDevInfo.guidProduct.Data1);
+            entry.isPlayStation = (entry.vid == 0x054C);
+        }
+
+        if (entry.devType != DI8DEVTYPE_MOUSE && entry.devType != DI8DEVTYPE_KEYBOARD) {
+            DIPROPGUIDANDPATH prop;
+            ZeroMemory(&prop, sizeof(prop));
+            prop.diph.dwSize = sizeof(DIPROPGUIDANDPATH);
+            prop.diph.dwHeaderSize = sizeof(DIPROPHEADER);
+            prop.diph.dwObj = 0;
+            prop.diph.dwHow = DIPH_DEVICE;
+            if (SUCCEEDED(dev->GetProperty(DIPROP_GUIDANDPATH, &prop.diph))) {
+                if (ContainsCaseInsensitiveW(prop.wszPath, L"IG_")) {
+                    entry.isXInputDevice = true;
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_DInputCacheMutex);
+        static size_t s_NextSlot = 0;
+        size_t slot = s_NextSlot % DINPUT_CACHE_SIZE;
+        bool foundFree = false;
+        for (size_t i = 0; i < DINPUT_CACHE_SIZE; ++i) {
+            if (!g_DInputDeviceCache[i].valid || g_DInputDeviceCache[i].dev == dev) {
+                slot = i;
+                foundFree = true;
+                break;
+            }
+        }
+        if (!foundFree) {
+            s_NextSlot++;
+        }
+        g_DInputDeviceCache[slot] = entry;
+    }
+
+    return entry;
+}
 
 DWORD TranslateStadiaButtonOffset(DWORD rawOffset) {
     switch (rawOffset) {
@@ -3741,6 +3846,26 @@ DWORD TranslateStadiaButtonOffset(DWORD rawOffset) {
     case 0x33: return 0x31; case 0x34: return 0x35; case 0x35: return 0x32;
     case 0x36: return 0x38; case 0x37: return 0x39; case 0x38: return 0x3B;
     case 0x39: return 0x3A; case 0x3B: return 0x37; case 0x3C: return 0x36;
+    }
+    return rawOffset;
+}
+
+DWORD TranslatePlayStationButtonOffset(DWORD rawOffset) {
+    switch (rawOffset) {
+    case 0x30: return 0x30; // Square -> X
+    case 0x31: return 0x33; // Cross -> A
+    case 0x32: return 0x34; // Circle -> B
+    case 0x33: return 0x31; // Triangle -> Y
+    case 0x34: return 0x35; // L1 -> LB
+    case 0x35: return 0x32; // R1 -> RB
+    case 0x36: return 0x36; // L2 -> LT
+    case 0x37: return 0x37; // R2 -> RT
+    case 0x38: return 0x3B; // Create/Share -> Back
+    case 0x39: return 0x3A; // Options -> Start
+    case 0x3A: return 0x38; // L3 -> LS
+    case 0x3B: return 0x39; // R3 -> RS
+    case 0x3C: return 0xFFFFFFFF; // PS Button -> ignore
+    case 0x3D: return 0xFFFFFFFF; // Touchpad -> ignore
     }
     return rawOffset;
 }
@@ -3756,8 +3881,21 @@ void TrackStadiaPOV(DWORD povValue) {
     }
 }
 
+HRESULT WINAPI HookedSetProperty(IDirectInputDevice8W* _this, REFGUID rguidProp, LPCDIPROPHEADER pdiph) {
+    InvalidateDInputDeviceCache(_this);
+    if (&rguidProp == &DIPROP_BUFFERSIZE && pdiph && pdiph->dwSize >= sizeof(DIPROPDWORD)) {
+        DIPROPDWORD modified = *(const DIPROPDWORD*)pdiph;
+        if (modified.dwData > 0 && modified.dwData < 1024) {
+            modified.dwData = 1024;
+        }
+        return oSetProperty(_this, rguidProp, &modified.diph);
+    }
+    return oSetProperty(_this, rguidProp, pdiph);
+}
+
 // --- THE ALT-TAB SAVIOR ---
 HRESULT WINAPI HookedSetCooperativeLevel(IDirectInputDevice8W* _this, HWND hwnd, DWORD dwFlags) {
+    InvalidateDInputDeviceCache(_this);
     DWORD newFlags = DISCL_BACKGROUND | DISCL_NONEXCLUSIVE;
     return oSetCooperativeLevel(_this, hwnd, newFlags);
 }
@@ -3831,14 +3969,9 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
     HRESULT hr = oGetDeviceData(_this, cbObjectData, rgdod, pdwInOut, dwFlags);
     if (FAILED(hr) || rgdod == nullptr || pdwInOut == nullptr || *pdwInOut == 0) return hr;
 
-    DIDEVICEINSTANCEW diDevInfo;
-    diDevInfo.dwSize = sizeof(DIDEVICEINSTANCEW);
-    DWORD devType = 0;
-    if (SUCCEEDED(_this->GetDeviceInfo(&diDevInfo))) {
-        devType = diDevInfo.dwDevType & 0xFF;
-    }
+    DInputDeviceCacheEntry devInfo = GetCachedDInputDeviceInfo(_this);
 
-    if (devType == DI8DEVTYPE_MOUSE) {
+    if (devInfo.devType == DI8DEVTYPE_MOUSE) {
         bool significantInput = false;
         for (DWORD i = 0; i < *pdwInOut; i++) {
             DWORD ofs = rgdod[i].dwOfs;
@@ -3856,7 +3989,7 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
         return hr;
     }
 
-    if (devType == DI8DEVTYPE_KEYBOARD) {
+    if (devInfo.devType == DI8DEVTYPE_KEYBOARD) {
         bool keyPressed = false;
         for (DWORD i = 0; i < *pdwInOut; i++) {
             if ((rgdod[i].dwData & 0x80) != 0) keyPressed = true;
@@ -3871,10 +4004,8 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
         return hr;
     }
 
-    XINPUT_STATE xState;
-    bool isXInputConnected = PollXInputActivity(&xState);
-
-    if (isXInputConnected && IsXInputActive(xState) && !g_IsControllerActive) {
+    bool useXInputPath = (devInfo.isXInputDevice && g_CachedXInputConnected);
+    if (useXInputPath && IsXInputActive(g_CachedXInputState) && !g_IsControllerActive) {
         g_IsControllerActive = true;
     }
 
@@ -3882,7 +4013,7 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
         DWORD originalOffset = rgdod[i].dwOfs;
         DWORD originalData = rgdod[i].dwData;
 
-        if (isXInputConnected) {
+        if (useXInputPath) {
             if (originalOffset == 0x0C) {
                 rgdod[i].dwOfs = 0x08;
             }
@@ -3891,22 +4022,7 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
                 rgdod[i].dwData = originalData;
             }
             else if (originalOffset == 0x08) {
-                bool currentLT = (xState.Gamepad.bLeftTrigger > 30);
-                bool currentRT = (xState.Gamepad.bRightTrigger > 30);
-
-                if (currentLT != g_LT_State) {
-                    g_LT_State = currentLT;
-                    rgdod[i].dwOfs = 0x36;
-                    rgdod[i].dwData = currentLT ? 0x80 : 0x00;
-                }
-                else if (currentRT != g_RT_State) {
-                    g_RT_State = currentRT;
-                    rgdod[i].dwOfs = 0x37;
-                    rgdod[i].dwData = currentRT ? 0x80 : 0x00;
-                }
-                else {
-                    rgdod[i].dwOfs = 0xFFFFFFFF;
-                }
+                rgdod[i].dwOfs = 0xFFFFFFFF;
             }
             else if (originalOffset >= 0x30 && originalOffset <= 0x3F) {
                 if (originalData & 0x80) {
@@ -3929,21 +4045,22 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
                 rgdod[i].dwOfs = targetedOffset;
             }
             else if (originalOffset == DIJOFS_POV(0)) {
-                g_DPadFromXInput = false;
                 if (LOWORD(originalData) != 0xFFFF) {
                     g_IsControllerActive = true;
                     SetCursorHidden(true, "GetDevData_XInputPOV");
                 }
-                TrackStadiaPOV(originalData);
             }
         }
         else {
             if (originalOffset >= 0x30 && originalOffset <= 0x3F) {
-                if (originalData & 0x80) {
+                DWORD mappedOffset = devInfo.isPlayStation
+                    ? TranslatePlayStationButtonOffset(originalOffset)
+                    : TranslateStadiaButtonOffset(originalOffset);
+                if (mappedOffset != 0xFFFFFFFF && (originalData & 0x80)) {
                     g_IsControllerActive = true;
                     SetCursorHidden(true, "GetDevData_DInputBtn");
                 }
-                rgdod[i].dwOfs = TranslateStadiaButtonOffset(originalOffset);
+                rgdod[i].dwOfs = mappedOffset;
             }
             else if (originalOffset == DIJOFS_POV(0)) {
                 g_DPadFromXInput = false;
@@ -3975,6 +4092,9 @@ void HookDInputVTable() {
     if (SUCCEEDED(pDI->CreateDevice(GUID_SysMouse, &pDevice, nullptr))) {
         void** vTable = *(void***)pDevice;
 
+        if (MH_CreateHook(vTable[6], &HookedSetProperty, (LPVOID*)&oSetProperty) == MH_OK) {
+            MH_EnableHook(vTable[6]);
+        }
         if (MH_CreateHook(vTable[9], &HookedGetDeviceState, (LPVOID*)&oGetDeviceState) == MH_OK) {
             MH_EnableHook(vTable[9]);
             //Log("Successfully hooked IDirectInputDevice8::GetDeviceState");
