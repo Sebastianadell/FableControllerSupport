@@ -39,7 +39,73 @@ static void LogFmt(const char* fmt, ...) {
 }
 
 typedef DWORD(WINAPI* XInputGetState_t)(DWORD dwUserIndex, XINPUT_STATE* pState);
+typedef DWORD(WINAPI* XInputSetState_t)(DWORD dwUserIndex, XINPUT_VIBRATION* pVibration);
 XInputGetState_t DynXInputGetState = nullptr;
+XInputSetState_t DynXInputSetState = nullptr;
+
+HMODULE g_hSelfModule = nullptr;
+bool g_ConfigVibration = true;
+
+static std::string TrimIniString(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) ++start;
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) --end;
+    return s.substr(start, end - start);
+}
+
+static bool ParseIniBool(const std::string& raw, bool defaultVal) {
+    std::string v = TrimIniString(raw);
+    for (char& c : v) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    if (v == "true" || v == "1" || v == "yes" || v == "on") return true;
+    if (v == "false" || v == "0" || v == "no" || v == "off") return false;
+    return defaultVal;
+}
+
+static void LoadConfig(HMODULE hModule) {
+    char pathBuf[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameA(hModule, pathBuf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return;
+
+    std::string dllPath(pathBuf, len);
+    size_t slash = dllPath.find_last_of("\\/");
+    if (slash == std::string::npos) return;
+    std::string iniPath = dllPath.substr(0, slash + 1) + "FableControllerSupport.ini";
+
+    std::ifstream in(iniPath);
+    if (!in.is_open()) {
+        std::ofstream out(iniPath, std::ios::out | std::ios::trunc);
+        if (out.is_open()) {
+            out << "[Settings]\n"
+                << "; Enable or disable controller vibration/rumble (true/false)\n"
+                << "Vibration=true\n";
+            out.close();
+        }
+        LogFmt("Created default config at %s (Vibration=%d)",
+            iniPath.c_str(), g_ConfigVibration ? 1 : 0);
+        return;
+    }
+
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string trimmed = TrimIniString(line);
+        if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#' || trimmed[0] == '[') continue;
+        size_t eq = trimmed.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = TrimIniString(trimmed.substr(0, eq));
+        std::string val = TrimIniString(trimmed.substr(eq + 1));
+        for (char& c : key) {
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        }
+        if (key == "vibration") {
+            g_ConfigVibration = ParseIniBool(val, g_ConfigVibration);
+        }
+    }
+    LogFmt("Loaded config from %s (Vibration=%d)",
+        iniPath.c_str(), g_ConfigVibration ? 1 : 0);
+}
 
 void InitializeXInput() {
     HMODULE hXInput = LoadLibraryA("xinput1_4.dll");
@@ -48,6 +114,7 @@ void InitializeXInput() {
 
     if (hXInput) {
         DynXInputGetState = (XInputGetState_t)GetProcAddress(hXInput, "XInputGetState");
+        DynXInputSetState = (XInputSetState_t)GetProcAddress(hXInput, "XInputSetState");
         //if (DynXInputGetState) Log("XInput dynamically loaded successfully.");
     }
 }
@@ -176,6 +243,16 @@ namespace Retail {
     constexpr uintptr_t ADDR_CTCINVENTORY_GET_QA_GRAPHIC       = 0x00581FA4;
     constexpr uintptr_t ADDR_CTCINVENTORY_GET_QA_ITEM          = 0x00581E33;
     constexpr uintptr_t ADDR_CTCINVENTORY_GET_QA_DEF           = 0x00581DDB;
+
+    // Cutscene Action Mode (Mask of Jack choice) Addresses (verified in Fable.exe)
+    constexpr uintptr_t ADDR_CPLAYERGUI_PCLASS                 = 0x013B8790;
+    constexpr ptrdiff_t OFFSET_CUTSCENE_ACTION_MODE            = 0xFA; // CSubtitleRenderer (+0x18) + 0xE2
+    constexpr uintptr_t ADDR_CINPUTPROCESS_YESNO_PROCESSINPUT  = 0x0068C880;
+    constexpr uintptr_t ADDR_CINPUTPROCESS_CUTSCENE_PROCESSINPUT = 0x006909A0;
+
+    // Controller Vibration / Rumble Addresses (verified in Fable.exe)
+    constexpr uintptr_t ADDR_CJOYSTICKDX_VFTABLE               = 0x0129EA7C;
+    constexpr uintptr_t ADDR_RUMBLE_GLOBALLY_ACTIVE            = 0x013966F0;
 }
 
 bool g_IsControllerActive = false;
@@ -207,6 +284,7 @@ DWORD g_LastXInputScanTick = 0;
 static float g_FrameRightStickX = 0.0f;
 static float g_FrameRightStickY = 0.0f;
 static bool g_RightStickScrolledThisFrame = false;
+static HWND g_GameHwnd = nullptr;
 
 #pragma pack(push, 1)
 struct EngineInputEvent {
@@ -1324,6 +1402,649 @@ bool __fastcall Hooked_GFPlayFullScreenXBoxMovie(
     return result;
 }
 
+// --- Controller Vibration / Rumble System (XInput + DirectInput FFB) ---
+struct FableInitRumble {
+    float MaxLevel;    // +0x00 (0.0 .. 1.0)
+    float Smoothness;  // +0x04 (0.0 = rough/low-freq .. 1.0 = smooth/high-freq)
+    float AttackTime;  // +0x08 (seconds)
+    float DecayTime;   // +0x0C (seconds)
+    bool  Cumulative;  // +0x10
+};
+
+struct alignas(8) FableActiveRumble {
+    int     ID;                 // +0x00
+    int     _pad04;             // +0x04
+    double  LastProcessTime;    // +0x08
+    float   MaxLevel;           // +0x10
+    float   Smoothness;         // +0x14
+    float   CumulativeMaxLevel; // +0x18
+    float   CurrentLevel;       // +0x1C
+    bool    FinishedAttack;     // +0x20
+    uint8_t _pad21[3];          // +0x21
+    float   AttackTime;         // +0x24
+    float   DecayTime;          // +0x28
+    uint8_t _pad2C[4];          // +0x2C
+};
+static_assert(sizeof(FableActiveRumble) == 48, "FableActiveRumble size mismatch");
+
+static constexpr size_t MAX_ACTIVE_RUMBLES = 16;
+static FableActiveRumble g_ActiveRumbles[MAX_ACTIVE_RUMBLES] = {};
+static bool g_ActiveRumbleUsed[MAX_ACTIVE_RUMBLES] = {};
+static std::mutex g_RumbleMutex;
+static double g_LastRumbleTime = 0.0;
+
+// XInput output cache
+static WORD g_LastXInputLeftMotor = 0;
+static WORD g_LastXInputRightMotor = 0;
+static DWORD g_LastXInputVibSlot = (DWORD)-1;
+
+// DirectInput FFB & HID Rumble state
+static IDirectInputDevice8W* g_ActiveDInputJoyDev = nullptr;
+static IDirectInputDevice8W* g_DInputFFBDev = nullptr;
+static IDirectInputEffect* g_DInputFFBEffect = nullptr;
+static bool g_DInputFFBInitAttempted = false;
+static DWORD g_DInputFFBAxes[2] = { DIJOFS_X, DIJOFS_Y };
+static DWORD g_DInputFFBAxisCount = 0;
+static LONG g_LastDInputMagnitude = 0;
+static bool g_DInputFFBPlaying = false;
+
+// Direct HID rumble (for controllers that do not expose DirectInput FFB:
+// Google Stadia 0x18D1:0x9400, Sony DualSense 0x054C:0x0CE6/0x0DF2, DualShock 4 0x054C:0x05C4/0x09CC/0x0BA0)
+enum HidRumbleKind {
+    HID_RUMBLE_NONE = 0,
+    HID_RUMBLE_STADIA,
+    HID_RUMBLE_DUALSENSE,
+    HID_RUMBLE_DUALSHOCK4
+};
+
+typedef BOOLEAN(WINAPI* HidD_SetOutputReport_t)(HANDLE HidDeviceObject, PVOID ReportBuffer, ULONG ReportBufferLength);
+static HidD_SetOutputReport_t DynHidD_SetOutputReport = nullptr;
+static bool g_HidApiLoaded = false;
+static IDirectInputDevice8W* g_HidRumbleDev = nullptr;
+static HANDLE g_HidRumbleHandle = INVALID_HANDLE_VALUE;
+static HidRumbleKind g_HidRumbleKind = HID_RUMBLE_NONE;
+static bool g_HidRumbleIsBluetooth = false;
+static bool g_HidRumbleInitAttempted = false;
+static WORD g_LastHidLeftMotor = 0;
+static WORD g_LastHidRightMotor = 0;
+static DWORD g_LastHidWriteTick = 0;
+static wchar_t g_ActiveDInputDevicePath[MAX_PATH] = {};
+static WORD g_ActiveDInputVid = 0;
+static WORD g_ActiveDInputPid = 0;
+
+static float Clamp01(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static BOOL CALLBACK EnumFFBActuatorAxesCallback(LPCDIDEVICEOBJECTINSTANCEW lpddoi, LPVOID pvRef) {
+    if (!lpddoi) return DIENUM_CONTINUE;
+    if (g_DInputFFBAxisCount < 2) {
+        g_DInputFFBAxes[g_DInputFFBAxisCount++] = lpddoi->dwOfs;
+    }
+    return (g_DInputFFBAxisCount >= 2) ? DIENUM_STOP : DIENUM_CONTINUE;
+}
+
+static uint32_t ComputePlayStationCRC32(uint8_t headerByte, const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    auto updateByte = [&crc](uint8_t b) {
+        crc ^= (uint32_t)b;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    };
+    updateByte(headerByte);
+    for (size_t i = 0; i < len; ++i) {
+        updateByte(data[i]);
+    }
+    return ~crc;
+}
+
+static void WriteHidOutputReport(const uint8_t* report, DWORD size) {
+    if (g_HidRumbleHandle == INVALID_HANDLE_VALUE || !report || size == 0) return;
+    DWORD written = 0;
+    if (!WriteFile(g_HidRumbleHandle, report, size, &written, nullptr)) {
+        if (!g_HidApiLoaded) {
+            g_HidApiLoaded = true;
+            HMODULE hHid = LoadLibraryA("hid.dll");
+            if (hHid) {
+                DynHidD_SetOutputReport = (HidD_SetOutputReport_t)GetProcAddress(hHid, "HidD_SetOutputReport");
+            }
+        }
+        if (DynHidD_SetOutputReport) {
+            DynHidD_SetOutputReport(g_HidRumbleHandle, (PVOID)report, size);
+        }
+    }
+}
+
+static void SendHidRumble(WORD leftW, WORD rightW) {
+    if (g_HidRumbleHandle == INVALID_HANDLE_VALUE) return;
+
+    if (g_HidRumbleKind == HID_RUMBLE_STADIA) {
+        uint8_t report[5] = {
+            0x05,
+            (uint8_t)(leftW & 0xFF),
+            (uint8_t)((leftW >> 8) & 0xFF),
+            (uint8_t)(rightW & 0xFF),
+            (uint8_t)((rightW >> 8) & 0xFF)
+        };
+        WriteHidOutputReport(report, sizeof(report));
+    }
+    else if (g_HidRumbleKind == HID_RUMBLE_DUALSENSE) {
+        uint8_t left8 = (uint8_t)(leftW >> 8);
+        uint8_t right8 = (uint8_t)(rightW >> 8);
+        if (!g_HidRumbleIsBluetooth) {
+            // DualSense USB Output Report 0x02 (48 bytes)
+            uint8_t report[48] = {};
+            report[0] = 0x02;
+            report[1] = 0x03; // compatible vibration (0x01) | haptics select (0x02)
+            report[2] = 0x00;
+            report[3] = right8;
+            report[4] = left8;
+            WriteHidOutputReport(report, sizeof(report));
+        }
+        else {
+            // DualSense Bluetooth Output Report 0x31 (78 bytes + CRC32)
+            uint8_t report[78] = {};
+            report[0] = 0x31;
+            report[1] = 0x02; // HID report tag
+            report[2] = 0x03; // compatible vibration | haptics select
+            report[3] = 0x00;
+            report[4] = right8;
+            report[5] = left8;
+            uint32_t crc = ComputePlayStationCRC32(0xA2, report, 74);
+            report[74] = (uint8_t)(crc & 0xFF);
+            report[75] = (uint8_t)((crc >> 8) & 0xFF);
+            report[76] = (uint8_t)((crc >> 16) & 0xFF);
+            report[77] = (uint8_t)((crc >> 24) & 0xFF);
+            WriteHidOutputReport(report, sizeof(report));
+        }
+    }
+    else if (g_HidRumbleKind == HID_RUMBLE_DUALSHOCK4) {
+        uint8_t left8 = (uint8_t)(leftW >> 8);
+        uint8_t right8 = (uint8_t)(rightW >> 8);
+        if (!g_HidRumbleIsBluetooth) {
+            // DualShock 4 USB Output Report 0x05 (32 bytes)
+            uint8_t report[32] = {};
+            report[0] = 0x05;
+            report[1] = 0x01; // rumble only (do not overwrite LEDs)
+            report[4] = right8;
+            report[5] = left8;
+            WriteHidOutputReport(report, sizeof(report));
+        }
+        else {
+            // DualShock 4 Bluetooth Output Report 0x11 (78 bytes + CRC32)
+            uint8_t report[78] = {};
+            report[0] = 0x11;
+            report[1] = 0xC0;
+            report[3] = 0x01; // rumble only
+            report[6] = right8;
+            report[7] = left8;
+            uint32_t crc = ComputePlayStationCRC32(0xA2, report, 74);
+            report[74] = (uint8_t)(crc & 0xFF);
+            report[75] = (uint8_t)((crc >> 8) & 0xFF);
+            report[76] = (uint8_t)((crc >> 16) & 0xFF);
+            report[77] = (uint8_t)((crc >> 24) & 0xFF);
+            WriteHidOutputReport(report, sizeof(report));
+        }
+    }
+}
+
+static HidRumbleKind DetectHidRumbleKind(WORD vid, WORD pid) {
+    if (vid == 0x18D1 && pid == 0x9400) return HID_RUMBLE_STADIA;
+    if (vid == 0x054C) {
+        if (pid == 0x0CE6 || pid == 0x0DF2) return HID_RUMBLE_DUALSENSE;
+        if (pid == 0x05C4 || pid == 0x09CC || pid == 0x0BA0) return HID_RUMBLE_DUALSHOCK4;
+    }
+    return HID_RUMBLE_NONE;
+}
+
+static bool IsBluetoothHidPath(const wchar_t* path) {
+    if (!path || !*path) return false;
+    // Windows Bluetooth HID paths include {00001124-0000-1000-8000-00805f9b34fb} or "bthenum" / "bthle"
+    for (const wchar_t* p = path; *p; ++p) {
+        if (_wcsnicmp(p, L"00001124-", 9) == 0 ||
+            _wcsnicmp(p, L"bthenum", 7) == 0 ||
+            _wcsnicmp(p, L"bthle", 5) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ReleaseHidRumble() {
+    if (g_HidRumbleHandle != INVALID_HANDLE_VALUE) {
+        if (g_LastHidLeftMotor != 0 || g_LastHidRightMotor != 0) {
+            SendHidRumble(0, 0);
+        }
+        CloseHandle(g_HidRumbleHandle);
+        g_HidRumbleHandle = INVALID_HANDLE_VALUE;
+    }
+    g_HidRumbleDev = nullptr;
+    g_HidRumbleKind = HID_RUMBLE_NONE;
+    g_HidRumbleIsBluetooth = false;
+    g_HidRumbleInitAttempted = false;
+    g_LastHidLeftMotor = 0;
+    g_LastHidRightMotor = 0;
+}
+
+static bool EnsureHidRumble(IDirectInputDevice8W* dev) {
+    HidRumbleKind kind = DetectHidRumbleKind(g_ActiveDInputVid, g_ActiveDInputPid);
+    if (!dev || kind == HID_RUMBLE_NONE || g_ActiveDInputDevicePath[0] == L'\0') {
+        return false;
+    }
+    if (g_HidRumbleDev != dev) {
+        ReleaseHidRumble();
+        g_HidRumbleDev = dev;
+    }
+    if (g_HidRumbleHandle != INVALID_HANDLE_VALUE) return true;
+    if (g_HidRumbleInitAttempted) return false;
+    g_HidRumbleInitAttempted = true;
+
+    HANDLE h = CreateFileW(
+        g_ActiveDInputDevicePath,
+        GENERIC_WRITE | GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        h = CreateFileW(
+            g_ActiveDInputDevicePath,
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr);
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        LogFmt("HID rumble: CreateFileW failed (kind=%d, err=%lu)", (int)kind, GetLastError());
+        return false;
+    }
+    g_HidRumbleHandle = h;
+    g_HidRumbleKind = kind;
+    g_HidRumbleIsBluetooth = IsBluetoothHidPath(g_ActiveDInputDevicePath);
+    LogFmt("HID rumble handle opened (kind=%d, bt=%d).", (int)kind, g_HidRumbleIsBluetooth ? 1 : 0);
+    return true;
+}
+
+static void ReleaseDInputForceFeedback() {
+    ReleaseHidRumble();
+    if (g_DInputFFBEffect) {
+        if (g_DInputFFBPlaying) {
+            g_DInputFFBEffect->Stop();
+            g_DInputFFBPlaying = false;
+        }
+        g_DInputFFBEffect->Release();
+        g_DInputFFBEffect = nullptr;
+    }
+    g_DInputFFBDev = nullptr;
+    g_DInputFFBInitAttempted = false;
+    g_DInputFFBAxisCount = 0;
+    g_LastDInputMagnitude = 0;
+}
+
+typedef HRESULT(WINAPI* tSetCooperativeLevel)(IDirectInputDevice8W* _this, HWND hwnd, DWORD dwFlags);
+extern tSetCooperativeLevel oSetCooperativeLevel;
+
+static bool EnsureDInputForceFeedback(IDirectInputDevice8W* dev) {
+    if (!dev) return false;
+    if (g_DInputFFBDev != dev) {
+        ReleaseDInputForceFeedback();
+        g_DInputFFBDev = dev;
+    }
+    if (g_DInputFFBEffect) return true;
+    if (g_DInputFFBInitAttempted) return false;
+    g_DInputFFBInitAttempted = true;
+
+    DIDEVCAPS caps = {};
+    caps.dwSize = sizeof(DIDEVCAPS);
+    if (FAILED(dev->GetCapabilities(&caps)) || (caps.dwFlags & DIDC_FORCEFEEDBACK) == 0) {
+        return false;
+    }
+
+    g_DInputFFBAxisCount = 0;
+    dev->EnumObjects(EnumFFBActuatorAxesCallback, nullptr, DIDFT_AXIS | DIDFT_FFACTUATOR);
+    if (g_DInputFFBAxisCount == 0) {
+        g_DInputFFBAxes[0] = DIJOFS_X;
+        g_DInputFFBAxisCount = 1;
+    }
+
+    // Turn off autocenter if supported so constant-force rumble feels clean.
+    DIPROPDWORD dipdw = {};
+    dipdw.diph.dwSize = sizeof(DIPROPDWORD);
+    dipdw.diph.dwHeaderSize = sizeof(DIPROPHEADER);
+    dipdw.diph.dwObj = 0;
+    dipdw.diph.dwHow = DIPH_DEVICE;
+    dipdw.dwData = DIPROPAUTOCENTER_OFF;
+    dev->SetProperty(DIPROP_AUTOCENTER, &dipdw.diph);
+
+    LONG directions[2] = { 0, 0 };
+    DICONSTANTFORCE cf = { 0 };
+    DIEFFECT eff = {};
+    eff.dwSize = sizeof(DIEFFECT);
+    eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
+    eff.dwDuration = INFINITE;
+    eff.dwSamplePeriod = 0;
+    eff.dwGain = DI_FFNOMINALMAX;
+    eff.dwTriggerButton = DIEB_NOTRIGGER;
+    eff.dwTriggerRepeatInterval = 0;
+    eff.cAxes = g_DInputFFBAxisCount;
+    eff.rgdwAxes = g_DInputFFBAxes;
+    eff.rglDirection = directions;
+    eff.lpEnvelope = nullptr;
+    eff.cbTypeSpecificParams = sizeof(DICONSTANTFORCE);
+    eff.lpvTypeSpecificParams = &cf;
+    eff.dwStartDelay = 0;
+
+    HRESULT hr = dev->CreateEffect(GUID_ConstantForce, &eff, &g_DInputFFBEffect, nullptr);
+    if (FAILED(hr) && oSetCooperativeLevel) {
+        // Device may have been created with DISCL_NONEXCLUSIVE before our hook installed.
+        // Try upgrading to DISCL_EXCLUSIVE lazily so DirectInput FFB can initialize.
+        HWND hwnd = g_GameHwnd ? g_GameHwnd : GetForegroundWindow();
+        if (hwnd) {
+            dev->Unacquire();
+            if (SUCCEEDED(oSetCooperativeLevel(dev, hwnd, DISCL_FOREGROUND | DISCL_EXCLUSIVE))) {
+                dev->Acquire();
+                hr = dev->CreateEffect(GUID_ConstantForce, &eff, &g_DInputFFBEffect, nullptr);
+            }
+            if (FAILED(hr)) {
+                dev->Unacquire();
+                oSetCooperativeLevel(dev, hwnd, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE);
+                dev->Acquire();
+            }
+        }
+    }
+    if (FAILED(hr) || !g_DInputFFBEffect) {
+        g_DInputFFBEffect = nullptr;
+        return false;
+    }
+    return true;
+}
+
+static void ApplyRumbleMotors(float leftMotor, float rightMotor) {
+    leftMotor = Clamp01(leftMotor);
+    rightMotor = Clamp01(rightMotor);
+
+    // 1. XInput path
+    if (g_ActiveXInputSlot != (DWORD)-1 && DynXInputSetState) {
+        // Stop any lingering DirectInput FFB if user switched to XInput.
+        if (g_DInputFFBEffect && g_DInputFFBPlaying) {
+            g_DInputFFBEffect->Stop();
+            g_DInputFFBPlaying = false;
+            g_LastDInputMagnitude = 0;
+        }
+
+        WORD leftW = (WORD)(leftMotor * 65535.0f + 0.5f);
+        WORD rightW = (WORD)(rightMotor * 65535.0f + 0.5f);
+
+        if (g_LastXInputVibSlot != (DWORD)-1 && g_LastXInputVibSlot != g_ActiveXInputSlot) {
+            XINPUT_VIBRATION zeroVib = { 0, 0 };
+            DynXInputSetState(g_LastXInputVibSlot, &zeroVib);
+        }
+
+        if (leftW != g_LastXInputLeftMotor || rightW != g_LastXInputRightMotor || g_LastXInputVibSlot != g_ActiveXInputSlot) {
+            XINPUT_VIBRATION vib = { leftW, rightW };
+            DynXInputSetState(g_ActiveXInputSlot, &vib);
+            g_LastXInputLeftMotor = leftW;
+            g_LastXInputRightMotor = rightW;
+            g_LastXInputVibSlot = g_ActiveXInputSlot;
+        }
+        return;
+    }
+
+    // Zero out XInput if we previously vibrated an XInput slot
+    if (g_LastXInputVibSlot != (DWORD)-1 && DynXInputSetState &&
+        (g_LastXInputLeftMotor != 0 || g_LastXInputRightMotor != 0)) {
+        XINPUT_VIBRATION zeroVib = { 0, 0 };
+        DynXInputSetState(g_LastXInputVibSlot, &zeroVib);
+        g_LastXInputLeftMotor = 0;
+        g_LastXInputRightMotor = 0;
+    }
+
+    // 2. Direct HID rumble path (Google Stadia, Sony DualSense, DualShock 4)
+    if (g_ActiveDInputJoyDev && EnsureHidRumble(g_ActiveDInputJoyDev)) {
+        WORD leftW = (WORD)(leftMotor * 65535.0f + 0.5f);
+        WORD rightW = (WORD)(rightMotor * 65535.0f + 0.5f);
+        DWORD nowTick = GetTickCount();
+        bool stopping = (leftW == 0 && rightW == 0) && (g_LastHidLeftMotor != 0 || g_LastHidRightMotor != 0);
+        bool changed = (leftW != g_LastHidLeftMotor || rightW != g_LastHidRightMotor);
+        if (stopping || (changed && (nowTick - g_LastHidWriteTick) >= 16)) {
+            SendHidRumble(leftW, rightW);
+            g_LastHidLeftMotor = leftW;
+            g_LastHidRightMotor = rightW;
+            g_LastHidWriteTick = nowTick;
+        }
+        return;
+    }
+
+    // 3. DirectInput FFB path (non-XInput controllers with DIDC_FORCEFEEDBACK)
+    if (g_ActiveDInputJoyDev && EnsureDInputForceFeedback(g_ActiveDInputJoyDev)) {
+        float combined = (leftMotor > rightMotor) ? leftMotor : rightMotor;
+        LONG mag = (LONG)(combined * (float)DI_FFNOMINALMAX + 0.5f);
+        if (mag <= 0) {
+            if (g_DInputFFBPlaying) {
+                g_DInputFFBEffect->Stop();
+                g_DInputFFBPlaying = false;
+                g_LastDInputMagnitude = 0;
+            }
+        }
+        else if (!g_DInputFFBPlaying || abs(mag - g_LastDInputMagnitude) >= 100) {
+            DICONSTANTFORCE cf = { mag };
+            DIEFFECT eff = {};
+            eff.dwSize = sizeof(DIEFFECT);
+            eff.cbTypeSpecificParams = sizeof(DICONSTANTFORCE);
+            eff.lpvTypeSpecificParams = &cf;
+            HRESULT hr = g_DInputFFBEffect->SetParameters(&eff, DIEP_TYPESPECIFICPARAMS | DIEP_START);
+            if (SUCCEEDED(hr)) {
+                g_DInputFFBPlaying = true;
+                g_LastDInputMagnitude = mag;
+            }
+            else if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED) {
+                g_ActiveDInputJoyDev->Acquire();
+            }
+        }
+    }
+}
+
+static void StopAllRumbleOutput(bool clearQueue) {
+    if (clearQueue) {
+        std::lock_guard<std::mutex> lock(g_RumbleMutex);
+        for (size_t i = 0; i < MAX_ACTIVE_RUMBLES; ++i) {
+            g_ActiveRumbleUsed[i] = false;
+        }
+    }
+
+    if (DynXInputSetState) {
+        if (g_LastXInputVibSlot != (DWORD)-1) {
+            XINPUT_VIBRATION zeroVib = { 0, 0 };
+            DynXInputSetState(g_LastXInputVibSlot, &zeroVib);
+        }
+        if (g_ActiveXInputSlot != (DWORD)-1 && g_ActiveXInputSlot != g_LastXInputVibSlot) {
+            XINPUT_VIBRATION zeroVib = { 0, 0 };
+            DynXInputSetState(g_ActiveXInputSlot, &zeroVib);
+        }
+        g_LastXInputLeftMotor = 0;
+        g_LastXInputRightMotor = 0;
+    }
+
+    if (g_DInputFFBEffect && g_DInputFFBPlaying) {
+        g_DInputFFBEffect->Stop();
+        g_DInputFFBPlaying = false;
+        g_LastDInputMagnitude = 0;
+    }
+
+    if (g_HidRumbleHandle != INVALID_HANDLE_VALUE && (g_LastHidLeftMotor != 0 || g_LastHidRightMotor != 0)) {
+        SendHidRumble(0, 0);
+        g_LastHidLeftMotor = 0;
+        g_LastHidRightMotor = 0;
+    }
+}
+
+static void UpdateRumbleSystem() {
+    double now = GFGetTime();
+    float dt = (g_LastRumbleTime > 0.0) ? (float)(now - g_LastRumbleTime) : 0.016f;
+    g_LastRumbleTime = now;
+    if (dt < 0.0f || dt > 0.1f) dt = 0.016f;
+
+    DWORD fgPid = 0;
+    HWND fgHwnd = GetForegroundWindow();
+    if (fgHwnd) GetWindowThreadProcessId(fgHwnd, &fgPid);
+    bool hasWindowFocus = (fgPid == 0 || fgPid == GetCurrentProcessId());
+    if (!g_ConfigVibration || !g_IsControllerActive || !hasWindowFocus) {
+        StopAllRumbleOutput(false);
+        return;
+    }
+
+    float totalLeft = 0.0f;
+    float totalRight = 0.0f;
+
+    {
+        std::lock_guard<std::mutex> lock(g_RumbleMutex);
+        for (size_t i = 0; i < MAX_ACTIVE_RUMBLES; ++i) {
+            if (!g_ActiveRumbleUsed[i]) continue;
+            FableActiveRumble& r = g_ActiveRumbles[i];
+            r.LastProcessTime = now;
+
+            if (!r.FinishedAttack) {
+                if (r.AttackTime <= 0.001f) {
+                    r.CurrentLevel = r.MaxLevel;
+                    r.FinishedAttack = true;
+                }
+                else {
+                    r.CurrentLevel += (r.MaxLevel / r.AttackTime) * dt;
+                    if (r.CurrentLevel >= r.MaxLevel) {
+                        r.CurrentLevel = r.MaxLevel;
+                        r.FinishedAttack = true;
+                    }
+                }
+            }
+            else {
+                if (r.DecayTime <= 0.001f) {
+                    g_ActiveRumbleUsed[i] = false;
+                    continue;
+                }
+                r.CurrentLevel -= (r.MaxLevel / r.DecayTime) * dt;
+                if (r.CurrentLevel <= 0.0f) {
+                    r.CurrentLevel = 0.0f;
+                    g_ActiveRumbleUsed[i] = false;
+                    continue;
+                }
+            }
+
+            float level = Clamp01(r.CurrentLevel);
+            float smooth = Clamp01(r.Smoothness);
+            // Smoothness: 0.0 = heavy low-freq (left), 0.5 = balanced both, 1.0 = light high-freq (right)
+            float leftWeight = Clamp01((1.0f - smooth) * 2.0f);
+            float rightWeight = Clamp01(smooth * 2.0f);
+            totalLeft += level * leftWeight;
+            totalRight += level * rightWeight;
+        }
+    }
+
+    ApplyRumbleMotors(totalLeft, totalRight);
+}
+
+static FableActiveRumble* __fastcall Hooked_CJoystickDX_GetRumbleWithID(void* _this, void* edx, int id) {
+    std::lock_guard<std::mutex> lock(g_RumbleMutex);
+    for (size_t i = 0; i < MAX_ACTIVE_RUMBLES; ++i) {
+        if (g_ActiveRumbleUsed[i] && g_ActiveRumbles[i].ID == id) {
+            return &g_ActiveRumbles[i];
+        }
+    }
+    return nullptr;
+}
+
+static const FableActiveRumble* __fastcall Hooked_CJoystickDX_PeekRumbleWithID(void* _this, void* edx, int id) {
+    return Hooked_CJoystickDX_GetRumbleWithID(_this, edx, id);
+}
+
+static void __fastcall Hooked_CJoystickDX_AddRumble(void* _this, void* edx, int id, const FableInitRumble* init, bool replace) {
+    if (!init || !g_ConfigVibration || !g_IsControllerActive) return;
+
+    float maxLevel = Clamp01(init->MaxLevel);
+    float smoothness = Clamp01(init->Smoothness);
+    float attack = (init->AttackTime > 0.0f) ? init->AttackTime : 0.0f;
+    float decay = (init->DecayTime > 0.0f) ? init->DecayTime : 0.0f;
+
+    std::lock_guard<std::mutex> lock(g_RumbleMutex);
+    if (maxLevel <= 0.001f) {
+        if (replace) {
+            for (size_t i = 0; i < MAX_ACTIVE_RUMBLES; ++i) {
+                if (g_ActiveRumbleUsed[i] && g_ActiveRumbles[i].ID == id) {
+                    g_ActiveRumbleUsed[i] = false;
+                }
+            }
+        }
+        return;
+    }
+
+    double now = GFGetTime();
+    int freeSlot = -1;
+    for (size_t i = 0; i < MAX_ACTIVE_RUMBLES; ++i) {
+        if (g_ActiveRumbleUsed[i]) {
+            if (g_ActiveRumbles[i].ID == id) {
+                FableActiveRumble& r = g_ActiveRumbles[i];
+                if (init->Cumulative) {
+                    r.CumulativeMaxLevel = Clamp01(r.CumulativeMaxLevel + maxLevel);
+                    r.MaxLevel = r.CumulativeMaxLevel;
+                    r.Smoothness = smoothness;
+                    r.AttackTime = attack;
+                    r.DecayTime = decay;
+                    r.FinishedAttack = (attack <= 0.001f);
+                    if (r.FinishedAttack) r.CurrentLevel = r.MaxLevel;
+                    r.LastProcessTime = now;
+                }
+                else if (replace || maxLevel >= r.CurrentLevel) {
+                    r.MaxLevel = maxLevel;
+                    r.CumulativeMaxLevel = maxLevel;
+                    r.Smoothness = smoothness;
+                    r.AttackTime = attack;
+                    r.DecayTime = decay;
+                    r.FinishedAttack = (attack <= 0.001f);
+                    if (r.FinishedAttack) r.CurrentLevel = maxLevel;
+                    r.LastProcessTime = now;
+                }
+                return;
+            }
+        }
+        else if (freeSlot == -1) {
+            freeSlot = (int)i;
+        }
+    }
+
+    if (freeSlot == -1) {
+        // Evict the weakest active rumble if all slots are occupied.
+        int weakest = 0;
+        for (size_t i = 1; i < MAX_ACTIVE_RUMBLES; ++i) {
+            if (g_ActiveRumbles[i].CurrentLevel < g_ActiveRumbles[weakest].CurrentLevel) {
+                weakest = (int)i;
+            }
+        }
+        freeSlot = weakest;
+    }
+
+    FableActiveRumble& slot = g_ActiveRumbles[freeSlot];
+    ZeroMemory(&slot, sizeof(slot));
+    slot.ID = id;
+    slot.LastProcessTime = now;
+    slot.MaxLevel = maxLevel;
+    slot.CumulativeMaxLevel = maxLevel;
+    slot.Smoothness = smoothness;
+    slot.AttackTime = attack;
+    slot.DecayTime = decay;
+    slot.FinishedAttack = (attack <= 0.001f);
+    slot.CurrentLevel = slot.FinishedAttack ? maxLevel : 0.0f;
+    g_ActiveRumbleUsed[freeSlot] = true;
+}
+
+static void __fastcall Hooked_CJoystickDX_ClearAllRumbles(void* _this, void* edx) {
+    StopAllRumbleOutput(true);
+}
+
 void __fastcall Hooked_CInputManager_Update(void* _this, void* edx) {
     g_pInputManager = _this;
     g_LastDPadMask = g_CurrentDPadMask;
@@ -1407,6 +2128,7 @@ void __fastcall Hooked_CInputManager_Update(void* _this, void* edx) {
 
     IG_ProcessActiveModalFromInputManager(_this);
     ProcessMovieSkipInput(_this);
+    UpdateRumbleSystem();
 }
 
 void __fastcall Hooked_ProcessBoastInput(void* _this, void* edx, const EngineInputEvent* event, void* processed_input) {
@@ -3161,6 +3883,56 @@ void __fastcall Hooked_CInputProcessQuestCompletionUI_ProcessInput(
     o_CInputProcessQuestCompletionUI_ProcessInput(_this, ev, processedInput);
 }
 
+// --- Cutscene Action Mode (Mask of Jack Choice) Controller Fix ---
+// While CSubtitleRenderer::CutsceneActionMode (CPlayerGui + 0xFA) is set,
+// CInputProcessYesNoQuestion::ProcessInput and CInputProcessCutScene::ProcessInput
+// take a hardcoded PC mouse-only branch and skip GAME_ACTION_ANSWER_QUESTION_YES/NO.
+typedef char(__thiscall* CutsceneChoiceProcessInput_t)(void* _this, const EngineInputEvent* ev, void* processedInput);
+static CutsceneChoiceProcessInput_t o_CInputProcessYesNoQuestion_ProcessInput = nullptr;
+static CutsceneChoiceProcessInput_t o_CInputProcessCutScene_ProcessInput = nullptr;
+
+static char CallWithCutsceneActionModeBypass(
+    CutsceneChoiceProcessInput_t origFn,
+    void* _this,
+    const EngineInputEvent* ev,
+    void* processedInput)
+{
+    bool isMouseEvent = (ev != nullptr && ev->DeviceType == 3u);
+    uint8_t* pCutsceneActionMode = nullptr;
+    uint8_t savedMode = 0;
+
+    if (!isMouseEvent && g_IsControllerActive) {
+        void* gui = *(void**)Retail::ADDR_CPLAYERGUI_PCLASS;
+        if (IsSanePtr(gui)) {
+            uint8_t* pFlag = (uint8_t*)((uintptr_t)gui + Retail::OFFSET_CUTSCENE_ACTION_MODE);
+            if (*pFlag != 0) {
+                pCutsceneActionMode = pFlag;
+                savedMode = *pFlag;
+                *pFlag = 0;
+            }
+        }
+    }
+
+    char ret = origFn(_this, ev, processedInput);
+
+    if (pCutsceneActionMode) {
+        *pCutsceneActionMode = savedMode;
+    }
+    return ret;
+}
+
+static char __fastcall Hooked_CInputProcessYesNoQuestion_ProcessInput(
+    void* _this, void* edx, const EngineInputEvent* ev, void* processedInput)
+{
+    return CallWithCutsceneActionModeBypass(o_CInputProcessYesNoQuestion_ProcessInput, _this, ev, processedInput);
+}
+
+static char __fastcall Hooked_CInputProcessCutScene_ProcessInput(
+    void* _this, void* edx, const EngineInputEvent* ev, void* processedInput)
+{
+    return CallWithCutsceneActionModeBypass(o_CInputProcessCutScene_ProcessInput, _this, ev, processedInput);
+}
+
 char __fastcall Hooked_IsEventQA(void* _this, void* edx, const void* event, int* item_index) {
     if (g_IsControllerActive && g_pPlayerGui) {
         bool showSpecial = *(bool*)((uintptr_t)g_pPlayerGui + Retail::OFFSET_SHOW_SPECIAL_BUTTONS);
@@ -3521,6 +4293,7 @@ int __fastcall Hooked_CPlayerGui_Dtor(void* _this, void* edx) {
 }
 
 int __fastcall Hooked_CMainGameComponent_Shutdown(void* _this, void* edx) {
+    StopAllRumbleOutput(true);
     ResetInGameSessionState("CMainGameComponent_Shutdown", g_pPlayerGui);
     int r = o_CMainGameComponent_Shutdown(_this);
     Log("CMainGameComponent_Shutdown: original returned");
@@ -3567,16 +4340,47 @@ void __fastcall Hooked_CPlayerGui_Update(void* _this, void* edx, bool paused) {
         memset(g_XboxAbilityBuffer, 0, sizeof(g_XboxAbilityBuffer));
         memset(g_XboxQuickAccessBuffer, 0, sizeof(g_XboxQuickAccessBuffer));
 
+        void** pGlobalGuiDef = (void**)Retail::ADDR_PGUIDEF_GLOBAL;
+        typedef void* (__cdecl* PeekGuiDef_t)();
+        PeekGuiDef_t PeekGuiDefFn = (PeekGuiDef_t)0x00438570;
+
+        g_UseXboxGuiDef = false;
+        void* cachedDef = *pGlobalGuiDef;
+        if (!cachedDef) {
+            cachedDef = PeekGuiDefFn();
+        }
+
         bool tempState = g_IsControllerActive;
         g_IsControllerActive = true;
         g_UseXboxGuiDef = true; // construct the Xbox draw objects against PLAYER_GUI_DEFAULT
 
-        void** pGlobalGuiDef = (void**)Retail::ADDR_PGUIDEF_GLOBAL;
-        void* cachedDef = *pGlobalGuiDef;
         *pGlobalGuiDef = nullptr;
 
         ((ConstructAbility_t)Retail::ADDR_CONSTRUCT_XBOX_ABILITY)(g_XboxAbilityBuffer, _this, illustrators);
         ((ConstructQuick_t)Retail::ADDR_CONSTRUCT_XBOX_QUICKACCESS)(g_XboxQuickAccessBuffer, _this, illustrators);
+
+        // PLAYER_GUI_DEFAULT leaves cutscene action mode icon IDs (+0x5F4/+0x5F8) as 0,
+        // which crashes CGraphicDataBank::GetGraphicMaxWidth(0) during CS_DRAGON_OUTRO_CHOICE.
+        // Backfill them from PLAYER_GUI_PC (with fallback to normal action icon +0x5DC).
+        void* xboxDef = *pGlobalGuiDef;
+        if (!xboxDef) {
+            xboxDef = PeekGuiDefFn();
+        }
+        if (xboxDef && cachedDef) {
+            uint32_t& xboxCutsceneIcon1 = *(uint32_t*)((uintptr_t)xboxDef + 0x5F4);
+            uint32_t& xboxCutsceneIcon2 = *(uint32_t*)((uintptr_t)xboxDef + 0x5F8);
+            uint32_t pcCutsceneIcon1 = *(uint32_t*)((uintptr_t)cachedDef + 0x5F4);
+            uint32_t pcCutsceneIcon2 = *(uint32_t*)((uintptr_t)cachedDef + 0x5F8);
+            uint32_t xboxNormalIcon = *(uint32_t*)((uintptr_t)xboxDef + 0x5DC);
+            if (xboxCutsceneIcon1 == 0) {
+                xboxCutsceneIcon1 = (pcCutsceneIcon1 != 0) ? pcCutsceneIcon1 : xboxNormalIcon;
+            }
+            if (xboxCutsceneIcon2 == 0) {
+                xboxCutsceneIcon2 = (pcCutsceneIcon2 != 0) ? pcCutsceneIcon2 : xboxNormalIcon;
+            }
+            LogFmt("Patched PLAYER_GUI_DEFAULT cutscene action icons: +0x5F4=%u, +0x5F8=%u (PC: %u/%u, fallback: %u)",
+                xboxCutsceneIcon1, xboxCutsceneIcon2, pcCutsceneIcon1, pcCutsceneIcon2, xboxNormalIcon);
+        }
 
         g_IsControllerActive = tempState;
         g_UseXboxGuiDef = false;
@@ -3739,7 +4543,6 @@ tGetDeviceData oGetDeviceData = nullptr;
 typedef HRESULT(WINAPI* tGetDeviceState)(IDirectInputDevice8W* _this, DWORD cbData, LPVOID lpvData);
 tGetDeviceState oGetDeviceState = nullptr;
 
-typedef HRESULT(WINAPI* tSetCooperativeLevel)(IDirectInputDevice8W* _this, HWND hwnd, DWORD dwFlags);
 tSetCooperativeLevel oSetCooperativeLevel = nullptr;
 
 typedef HRESULT(WINAPI* tSetProperty)(IDirectInputDevice8W* _this, REFGUID rguidProp, LPCDIPROPHEADER pdiph);
@@ -3752,6 +4555,8 @@ struct DInputDeviceCacheEntry {
     WORD pid;
     bool isXInputDevice;
     bool isPlayStation;
+    bool supportsForceFeedback;
+    wchar_t devicePath[MAX_PATH];
     bool valid;
 };
 
@@ -3812,9 +4617,15 @@ static DInputDeviceCacheEntry GetCachedDInputDeviceInfo(IDirectInputDevice8W* de
             prop.diph.dwObj = 0;
             prop.diph.dwHow = DIPH_DEVICE;
             if (SUCCEEDED(dev->GetProperty(DIPROP_GUIDANDPATH, &prop.diph))) {
+                wcsncpy_s(entry.devicePath, prop.wszPath, _TRUNCATE);
                 if (ContainsCaseInsensitiveW(prop.wszPath, L"IG_")) {
                     entry.isXInputDevice = true;
                 }
+            }
+            DIDEVCAPS caps = {};
+            caps.dwSize = sizeof(DIDEVCAPS);
+            if (SUCCEEDED(dev->GetCapabilities(&caps)) && (caps.dwFlags & DIDC_FORCEFEEDBACK) != 0) {
+                entry.supportsForceFeedback = true;
             }
         }
     }
@@ -3896,6 +4707,21 @@ HRESULT WINAPI HookedSetProperty(IDirectInputDevice8W* _this, REFGUID rguidProp,
 // --- THE ALT-TAB SAVIOR ---
 HRESULT WINAPI HookedSetCooperativeLevel(IDirectInputDevice8W* _this, HWND hwnd, DWORD dwFlags) {
     InvalidateDInputDeviceCache(_this);
+    if (hwnd) g_GameHwnd = hwnd;
+
+    if (g_ConfigVibration && _this) {
+        DInputDeviceCacheEntry devInfo = GetCachedDInputDeviceInfo(_this);
+        if (devInfo.devType != DI8DEVTYPE_MOUSE && devInfo.devType != DI8DEVTYPE_KEYBOARD &&
+            !devInfo.isXInputDevice && devInfo.supportsForceFeedback) {
+            // DirectInput Force Feedback requires DISCL_EXCLUSIVE.
+            // Prefer BACKGROUND to preserve Alt-Tab stability, falling back to FOREGROUND then NONEXCLUSIVE.
+            HRESULT hr = oSetCooperativeLevel(_this, hwnd, DISCL_BACKGROUND | DISCL_EXCLUSIVE);
+            if (SUCCEEDED(hr)) return hr;
+            hr = oSetCooperativeLevel(_this, hwnd, DISCL_FOREGROUND | DISCL_EXCLUSIVE);
+            if (SUCCEEDED(hr)) return hr;
+        }
+    }
+
     DWORD newFlags = DISCL_BACKGROUND | DISCL_NONEXCLUSIVE;
     return oSetCooperativeLevel(_this, hwnd, newFlags);
 }
@@ -3951,12 +4777,30 @@ HRESULT WINAPI HookedGetDeviceState(IDirectInputDevice8W* _this, DWORD cbData, L
         for (int i = 0; i < 32; i++) {
             if (js->rgbButtons[i] & 0x80) {
                 g_IsControllerActive = true;
+                if (g_ActiveDInputJoyDev != _this) {
+                    DInputDeviceCacheEntry di = GetCachedDInputDeviceInfo(_this);
+                    if (!di.isXInputDevice) {
+                        g_ActiveDInputJoyDev = _this;
+                        g_ActiveDInputVid = di.vid;
+                        g_ActiveDInputPid = di.pid;
+                        wcsncpy_s(g_ActiveDInputDevicePath, di.devicePath, _TRUNCATE);
+                    }
+                }
                 SetCursorHidden(true, "GetDevState_JoyBtn");
             }
         }
         for (int i = 0; i < 4; i++) {
             if (js->rgdwPOV[i] != -1 && js->rgdwPOV[i] != 65535) {
                 g_IsControllerActive = true;
+                if (g_ActiveDInputJoyDev != _this) {
+                    DInputDeviceCacheEntry di = GetCachedDInputDeviceInfo(_this);
+                    if (!di.isXInputDevice) {
+                        g_ActiveDInputJoyDev = _this;
+                        g_ActiveDInputVid = di.vid;
+                        g_ActiveDInputPid = di.pid;
+                        wcsncpy_s(g_ActiveDInputDevicePath, di.devicePath, _TRUNCATE);
+                    }
+                }
                 SetCursorHidden(true, "GetDevState_JoyPOV");
             }
         }
@@ -3984,6 +4828,7 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
             if (g_IsControllerActive) {
                 g_IsControllerActive = false;
                 g_ActiveXInputSlot = (DWORD)-1;
+                StopAllRumbleOutput(true);
             }
         }
         return hr;
@@ -3999,6 +4844,7 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
             if (g_IsControllerActive) {
                 g_IsControllerActive = false;
                 g_ActiveXInputSlot = (DWORD)-1;
+                StopAllRumbleOutput(true);
             }
         }
         return hr;
@@ -4052,6 +4898,14 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
             }
         }
         else {
+            if (!devInfo.isXInputDevice) {
+                if (g_ActiveDInputJoyDev != _this) {
+                    g_ActiveDInputJoyDev = _this;
+                    g_ActiveDInputVid = devInfo.vid;
+                    g_ActiveDInputPid = devInfo.pid;
+                    wcsncpy_s(g_ActiveDInputDevicePath, devInfo.devicePath, _TRUNCATE);
+                }
+            }
             if (originalOffset >= 0x30 && originalOffset <= 0x3F) {
                 DWORD mappedOffset = devInfo.isPlayStation
                     ? TranslatePlayStationButtonOffset(originalOffset)
@@ -4265,6 +5119,27 @@ void InjectGUIHotswapHooks() {
         MH_EnableHook((LPVOID)Retail::ADDR_CINPUTPROCESS_QUESTCOMPLETION_PROCESSINPUT);
     }
 
+    // Cutscene Action Mode (Mask of Jack choice) Controller Fix
+    if (MH_CreateHook((LPVOID)Retail::ADDR_CINPUTPROCESS_YESNO_PROCESSINPUT, &Hooked_CInputProcessYesNoQuestion_ProcessInput, (LPVOID*)&o_CInputProcessYesNoQuestion_ProcessInput) == MH_OK) {
+        MH_EnableHook((LPVOID)Retail::ADDR_CINPUTPROCESS_YESNO_PROCESSINPUT);
+    }
+    if (MH_CreateHook((LPVOID)Retail::ADDR_CINPUTPROCESS_CUTSCENE_PROCESSINPUT, &Hooked_CInputProcessCutScene_ProcessInput, (LPVOID*)&o_CInputProcessCutScene_ProcessInput) == MH_OK) {
+        MH_EnableHook((LPVOID)Retail::ADDR_CINPUTPROCESS_CUTSCENE_PROCESSINPUT);
+    }
+
+    // Patch CJoystickDX vtable rumble slots (+0x34 GetRumbleWithID, +0x38 PeekRumbleWithID, +0x44 AddRumble, +0x48 ClearAllRumbles)
+    {
+        void** vft = (void**)Retail::ADDR_CJOYSTICKDX_VFTABLE;
+        DWORD oldRumbleProt = 0;
+        if (VirtualProtect(&vft[13], sizeof(void*) * 6, PAGE_READWRITE, &oldRumbleProt)) {
+            vft[13] = (void*)&Hooked_CJoystickDX_GetRumbleWithID;  // +0x34
+            vft[14] = (void*)&Hooked_CJoystickDX_PeekRumbleWithID; // +0x38
+            vft[17] = (void*)&Hooked_CJoystickDX_AddRumble;        // +0x44
+            vft[18] = (void*)&Hooked_CJoystickDX_ClearAllRumbles;  // +0x48
+            VirtualProtect(&vft[13], sizeof(void*) * 6, oldRumbleProt, &oldRumbleProt);
+        }
+    }
+
     if (Retail::ADDR_ISTOGGLE_ZTARGET != 0x0) {
         if (MH_CreateHook((LPVOID)Retail::ADDR_ISTOGGLE_ZTARGET, &Hooked_IsToggleZTarget, (LPVOID*)&o_IsToggleZTarget) == MH_OK) {
             MH_EnableHook((LPVOID)Retail::ADDR_ISTOGGLE_ZTARGET);
@@ -4317,12 +5192,15 @@ static LONG WINAPI CrashLogger(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static DWORD WINAPI MainThread(LPVOID) {
+static DWORD WINAPI MainThread(LPVOID lpParam) {
+    HMODULE hMod = (HMODULE)lpParam;
     if (ENABLE_LOGGING) {
         g_Log.open("FableControllerSupport.log", std::ios::out | std::ios::trunc);
         Log("FableControllerSupport Initializing...");
         AddVectoredExceptionHandler(1, CrashLogger);
     }
+
+    LoadConfig(hMod);
 
     if (MH_Initialize() == MH_OK) {
         InitializeXInput();
@@ -4334,10 +5212,13 @@ static DWORD WINAPI MainThread(LPVOID) {
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        g_hSelfModule = hModule;
         DisableThreadLibraryCalls(hModule);
         CreateThread(nullptr, 0, MainThread, hModule, 0, nullptr);
     }
     else if (reason == DLL_PROCESS_DETACH) {
+        StopAllRumbleOutput(true);
+        ReleaseDInputForceFeedback();
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
         if (g_Log.is_open()) g_Log.close();
